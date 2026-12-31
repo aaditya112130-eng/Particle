@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Particle Memories</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:sans-serif}
+  #hint{position:fixed;bottom:14px;width:100%;text-align:center;color:#fff8;font-size:14px}
+  #cam{position:fixed;right:10px;top:10px;width:160px;opacity:.35;transform:scaleX(-1);border-radius:8px}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}
+</script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+</head>
+<body>
+<video id="cam" playsinline></video>
+<div id="hint">Spread your hand to disintegrate. Close your fist for the next picture. (Or hold SPACE)</div>
+<script type="module">
+import * as THREE from 'three';
+
+const IMAGE_COUNT = 7, N = 60000, COLS = 190;
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(55, innerWidth/innerHeight, 1, 3000);
+camera.position.z = 420;
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const pos = new Float32Array(N*3), col = new Float32Array(N*3);
+const target = new Float32Array(N*3), tcol = new Float32Array(N*3);
+const scat = new Float32Array(N*3);
+for (let i=0;i<N;i++){
+  const v = new THREE.Vector3().randomDirection().multiplyScalar(150+Math.random()*450);
+  scat.set([v.x,v.y,v.z], i*3);
+  pos.set([(Math.random()-.5)*800,(Math.random()-.5)*800,(Math.random()-.5)*800], i*3);
+}
+const geo = new THREE.BufferGeometry();
+geo.setAttribute('position', new THREE.BufferAttribute(pos,3));
+geo.setAttribute('color', new THREE.BufferAttribute(col,3));
+const points = new THREE.Points(geo, new THREE.PointsMaterial({size:2.2, vertexColors:true, sizeAttenuation:true}));
+scene.add(points);
+
+// load and sample images
+const samples = [];
+function sample(img){
+  const rows = Math.round(COLS*img.height/img.width);
+  const c = document.createElement('canvas'); c.width = COLS; c.height = rows;
+  const x = c.getContext('2d'); x.drawImage(img,0,0,COLS,rows);
+  const d = x.getImageData(0,0,COLS,rows).data;
+  return {rows, d};
+}
+await Promise.all(Array.from({length:IMAGE_COUNT},(_,k)=>new Promise(res=>{
+  const im = new Image(); im.onload=()=>{samples[k]=sample(im);res();};
+  im.onerror=()=>{console.warn('missing',k+1+'.jpg');res();};
+  im.src = (k+1)+'.jpg';
+})));
+
+let current = 0;
+function setTargets(k){
+  const s = samples[k]; if(!s) return;
+  const scale = 2.6;
+  for (let i=0;i<N;i++){
+    const px = Math.floor(Math.random()*COLS), py = Math.floor(Math.random()*s.rows);
+    const o = (py*COLS+px)*4;
+    const r=s.d[o]/255, g=s.d[o+1]/255, b=s.d[o+2]/255;
+    const lum = (r+g+b)/3;
+    target[i*3]   = (px-COLS/2)*scale + (Math.random()-.5)*scale;
+    target[i*3+1] = (s.rows/2-py)*scale + (Math.random()-.5)*scale;
+    target[i*3+2] = (lum-.5)*60;
+    tcol[i*3]=r; tcol[i*3+1]=g; tcol[i*3+2]=b;
+  }
+}
+setTargets(0);
+
+// hand state
+let open = false, spreadAmt = 0, wasOpen = false;
+function setOpen(v){
+  open = v;
+  if (wasOpen && !open){            // fist after spread -> next picture
+    current = (current+1)%IMAGE_COUNT;
+    setTargets(current);
+  }
+  wasOpen = wasOpen || open;
+  if (!open && wasOpen) wasOpen = false;
+  if (open) wasOpen = true;
+}
+addEventListener('keydown',e=>{ if(e.code==='Space') setOpen(true); });
+addEventListener('keyup',e=>{ if(e.code==='Space') setOpen(false); });
+
+const hands = new Hands({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`});
+hands.setOptions({maxNumHands:1, modelComplexity:0, minDetectionConfidence:.6, minTrackingConfidence:.5});
+let isOpenState = false;
+hands.onResults(r=>{
+  if(!r.multiHandLandmarks || !r.multiHandLandmarks.length) return;
+  const l = r.multiHandLandmarks[0];
+  const d=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+  const palm = d(l[0],l[9]);
+  const ratio = [8,12,16,20].reduce((s,i)=>s+d(l[i],l[0]),0)/4/palm;
+  if (!isOpenState && ratio>1.7){ isOpenState=true; setOpen(true); }
+  else if (isOpenState && ratio<1.35){ isOpenState=false; setOpen(false); }
+});
+const video = document.getElementById('cam');
+new Camera(video,{onFrame:async()=>{await hands.send({image:video});},width:320,height:240}).start().catch(()=>{});
+
+// drag to rotate
+let drag=false, rx=0, ry=0, lx=0, ly=0;
+addEventListener('pointerdown',e=>{drag=true;lx=e.clientX;ly=e.clientY;});
+addEventListener('pointerup',()=>drag=false);
+addEventListener('pointermove',e=>{ if(!drag)return; ry+=(e.clientX-lx)*.005; rx+=(e.clientY-ly)*.005; lx=e.clientX; ly=e.clientY;});
+addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);});
+
+let t=0;
+function animate(){
+  requestAnimationFrame(animate);
+  t+=.01;
+  spreadAmt += ((open?1:0)-spreadAmt)*0.06;
+  for (let i=0;i<N;i++){
+    const k=i*3, w=Math.sin(t*2+i)*1.2*spreadAmt;
+    pos[k]   += (target[k]  +scat[k]  *spreadAmt+w - pos[k])  *0.07;
+    pos[k+1] += (target[k+1]+scat[k+1]*spreadAmt   - pos[k+1])*0.07;
+    pos[k+2] += (target[k+2]+scat[k+2]*spreadAmt   - pos[k+2])*0.07;
+    col[k]   += (tcol[k]  -col[k])  *0.08;
+    col[k+1] += (tcol[k+1]-col[k+1])*0.08;
+    col[k+2] += (tcol[k+2]-col[k+2])*0.08;
+  }
+  geo.attributes.position.needsUpdate = true;
+  geo.attributes.color.needsUpdate = true;
+  points.rotation.y += ((ry+Math.sin(t)*.08)-points.rotation.y)*.1;
+  points.rotation.x += (rx-points.rotation.x)*.1;
+  renderer.render(scene,camera);
+}
+animate();
+</script>
+</body>
+</html>
